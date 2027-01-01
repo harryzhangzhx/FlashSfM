@@ -1,6 +1,11 @@
 // Reductions over half-precision similarity tiles + union-find track building.
 #include "common.h"
+#ifndef USE_HIP
 #include <cuda_fp16.h>
+#define SHFL_MASK ~0u
+#else
+#define SHFL_MASK ~0ull
+#endif
 #define TOP2(v)                                                                                                        \
   {                                                                                                                    \
     unsigned v_ = (v);                                                                                                 \
@@ -9,20 +14,15 @@
     b1 = max(b1, v_);                                                                                                  \
   }
 // similarities are >= 0, so half bits compare as integers; (bits<<16 | column) carries the argmax for free
-DEV void warp_top2(const uint64_t *row, int n, unsigned &b1, unsigned &b2) {
+DEV void warp_top2(const uint16_t *row, int n, unsigned &b1, unsigned &b2) {
   const int lane = threadIdx.x & 31;
   b1 = b2 = 0;
-  for (int c = lane; c < n / 4; c += 32) {
-    uint64_t q = row[c];
-    unsigned lo = (unsigned)q, hi = (unsigned)(q >> 32), j = c * 4;
+  for (int j = lane; j < n; j += 32) {
     // negative halves cannot occur (non-negative descriptors)
-    TOP2((lo << 16) | j);
-    TOP2((lo & 0xffff0000u) | (j + 1));
-    TOP2((hi << 16) | (j + 2));
-    TOP2((hi & 0xffff0000u) | (j + 3));
+    TOP2((((unsigned)row[j]) << 16) | (unsigned)j);
   }
   for (int s = 16; s; s >>= 1) {
-    unsigned o1 = __shfl_xor_sync(~0u, b1, s), o2 = __shfl_xor_sync(~0u, b2, s);
+    unsigned o1 = __shfl_xor_sync(SHFL_MASK, b1, s), o2 = __shfl_xor_sync(SHFL_MASK, b2, s);
     unsigned hi = max(b1, o1), lo = min(b1, o1);
     b2 = max(lo, max(b2, o2));
     b1 = hi;
@@ -39,20 +39,23 @@ DEV bool accept(unsigned b1, unsigned b2, float ratio, float maxd) {
 }
 
 // tile of (na x nb) images with k features each: votes[ia][ib] += ratio-test survivors
-__global__ void k_vote(const uint16_t *S, int k, int stride, int ia, int ib, int nb, int N, const int *cnt, int *votes,
-                       float ratio, float maxd) {
+__global__ void k_vote(const uint16_t *S, int k, int stride, int na, int ia, int ib, int nb, int N, const int *cnt,
+                       int *votes, float ratio, float maxd) {
   const int w = threadIdx.x >> 5, row = blockIdx.x * (blockDim.x >> 5) + w, a = ia + row / k, b = ib + blockIdx.y;
-  if (a >= N || b >= N || b <= a || row % k >= cnt[a])
+  if (row >= na * k || a >= N || b >= N || b <= a || row % k >= cnt[a])
     return;
   unsigned b1, b2;
-  warp_top2((const uint64_t *)(S + (size_t)row * stride + blockIdx.y * k), k, b1, b2);
+  warp_top2(S + (size_t)row * stride + blockIdx.y * k, k, b1, b2);
   if ((threadIdx.x & 31) == 0 && accept(b1, b2, ratio, maxd)) {
     atomicAdd(&votes[a * N + b], 1);
   }
 }
 API void fs_vote(const uint16_t *S, int k, int stride, int na, int nb, int ia, int ib, int N, const int *cnt,
                  int *votes, float ratio, float maxd) {
-  k_vote<<<dim3((na * k + 7) / 8, nb), 256>>>(S, k, stride, ia, ib, nb, N, cnt, votes, ratio, maxd);
+  WAVE32_GUARD();
+  if (k <= 0 || na <= 0 || nb <= 0)
+    return;
+  k_vote<<<dim3((na * k + 7) / 8, nb), 256>>>(S, k, stride, na, ia, ib, nb, N, cnt, votes, ratio, maxd);
 }
 
 // full matching: ratio test per row; column conflicts resolved by keeping the most similar row
@@ -69,7 +72,7 @@ __global__ void k_rows(const uint16_t *S, int K, int p0, const int2 *pairs, cons
     return;
   }
   unsigned b1, b2;
-  warp_top2((const uint64_t *)(S + ((size_t)p * K + r) * K), K, b1, b2);
+  warp_top2(S + ((size_t)p * K + r) * K, K, b1, b2);
   if (lane)
     return;
   if (accept(b1, b2, ratio, maxd)) {
@@ -101,6 +104,9 @@ __global__ void k_emit(int K, int p0, const unsigned *best, unsigned *col, int2 
 }
 API void fs_match(const uint16_t *S, int K, int P, int p0, const int2 *pairs, const int *cnt, unsigned *best,
                   unsigned *col, int2 *match, int *nm, int M, float ratio, float maxd) {
+  WAVE32_GUARD();
+  if (P <= 0 || K <= 0)
+    return;
   CK(cudaMemsetAsync(col, 0, (size_t)P * K * 4));
   k_rows<<<dim3((K + 7) / 8, P), 256>>>(S, K, p0, pairs, cnt, best, col, ratio, maxd);
   k_emit<<<P, 256>>>(K, p0, best, col, match, nm, M);
@@ -152,7 +158,11 @@ __global__ void k_init(int *L, int n) {
 }
 API void fs_tracks(int *L, int n, const int2 *pairs, const int2 *match, const uint8_t *inl, const int *nm,
                    const uint8_t *use, int K, int M, int P) {
+  WAVE32_GUARD();
+  if (n <= 0)
+    return;
   k_init<<<(n + 255) / 256, 256>>>(L, n);
-  k_hook<<<(unsigned)(((size_t)P * M + 255) / 256), 256>>>(L, pairs, match, inl, nm, use, K, M, P);
+  if (P > 0 && M > 0)
+    k_hook<<<(unsigned)(((size_t)P * M + 255) / 256), 256>>>(L, pairs, match, inl, nm, use, K, M, P);
   k_flat<<<(n + 255) / 256, 256>>>(L, n);
 }

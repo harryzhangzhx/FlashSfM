@@ -1,6 +1,6 @@
 """Images -> features -> verified pairs. Everything stays on the GPU."""
 
-import torch, ctypes, time
+import math, torch, ctypes, time
 from .lib import call
 
 DEV = "cuda"
@@ -40,6 +40,10 @@ def sift_ctx(B, W, H, K):
 
 def extract(images, K=4096, B=16, peak=0.02 / 3, edge=10.0, ori=2):
     N, H, W = len(images.names), images.H, images.W
+    if N == 0:
+        return (torch.zeros(0, K, 4, device=DEV),
+                torch.zeros(0, K, 128, dtype=torch.half, device=DEV),
+                torch.zeros(0, dtype=torch.int32, device=DEV))
     h = sift_ctx(B, W, H, K)
     kp = torch.zeros(N, K, 4, device=DEV)
     de = torch.zeros(N, K, 128, dtype=torch.uint8, device=DEV)
@@ -62,7 +66,13 @@ def extract(images, K=4096, B=16, peak=0.02 / 3, edge=10.0, ori=2):
 
 def vote(desc, cnt, k=512, tile=8, ratio=0.8, maxd=0.7):
     """all-pairs preemptive matching with the k coarsest features"""
+    if desc.ndim != 3 or k < 1 or k > desc.shape[1]:
+        raise ValueError("k must be between 1 and desc.shape[1]")
+    if tile < 1:
+        raise ValueError("tile must be positive")
     N = desc.shape[0]
+    if N == 0:
+        return torch.zeros(0, 0, dtype=torch.int32, device=DEV)
     d = desc[:, :k]
     c = cnt.clamp(max=k)
     V = torch.zeros(N, N, dtype=torch.int32, device=DEV)
@@ -80,17 +90,32 @@ def vote(desc, cnt, k=512, tile=8, ratio=0.8, maxd=0.7):
 
 
 def select_pairs(V, k=24, minv=6, always=10):
+    if V.ndim != 2 or V.shape[0] != V.shape[1]:
+        raise ValueError("V must be a square matrix")
     N = V.shape[0]
-    v, j = V.topk(min(k, N - 1), dim=1)
+    if N < 2 or k < 1:
+        return torch.empty(0, 2, dtype=torch.int32, device=DEV)
+    width = min(k, N - 1)
+    v, j = V.topk(width, dim=1)
     M = torch.zeros(N, N, dtype=torch.bool, device=DEV)
     ok = v >= minv
-    ok[:, :always] |= v[:, :always] > 0
+    a = min(max(always, 0), width)
+    ok[:, :a] |= v[:, :a] > 0
     M.scatter_(1, j, ok)
     return torch.triu(M | M.t(), 1).nonzero().int().contiguous()
 
 
 def match(desc, cnt, pairs, K=4096, M=1024, tile=None, ratio=0.8, maxd=0.7):
+    if desc.ndim != 3 or K < 1 or K > desc.shape[1]:
+        raise ValueError("K must be between 1 and desc.shape[1]")
+    if M < 0:
+        raise ValueError("M must be non-negative")
+    if tile is not None and tile < 1:
+        raise ValueError("tile must be positive")
     P = pairs.shape[0]
+    if P == 0:
+        return (torch.zeros(0, M, 2, dtype=torch.int32, device=DEV),
+                torch.zeros(0, dtype=torch.int32, device=DEV))
     tile = tile or max(1, (4096 * 4096) // (K * K))
     d = desc[:, :K]
     c = cnt.clamp(max=K)
@@ -115,9 +140,22 @@ def match(desc, cnt, pairs, K=4096, M=1024, tile=None, ratio=0.8, maxd=0.7):
 def two_view(kp, foc, pp, pairs, m, nm, thr=2.0, hyps=2, sel=None, fscale=1.0, want_inl=True, fsv=None):
     P = pairs.shape[0] if sel is None else sel.shape[0]
     K, M = kp.shape[1], m.shape[1]
-    R = torch.empty(P, 3, 3, device=DEV)
-    t = torch.empty(P, 3, device=DEV)
-    n = torch.empty(P, dtype=torch.int32, device=DEV)
+    if P == 0:
+        return (torch.eye(3, device=DEV).expand(0, 3, 3).contiguous(),
+                torch.zeros(0, 3, device=DEV),
+                torch.zeros(0, dtype=torch.int32, device=DEV),
+                torch.empty(0, device=DEV),
+                torch.empty(0, device=DEV),
+                torch.empty(0, M, dtype=torch.uint8, device=DEV) if want_inl else None)
+    if foc.numel() == 0 or not bool(torch.isfinite(foc).all()) or not bool((foc > 0).all()):
+        raise ValueError("foc must contain finite positive focal lengths")
+    if not (math.isfinite(fscale) and fscale > 0):
+        raise ValueError("fscale must be finite and positive")
+    if fsv is not None and (fsv.numel() == 0 or not bool(torch.isfinite(fsv).all()) or not bool((fsv > 0).all())):
+        raise ValueError("fsv must contain finite positive focal scales")
+    R = torch.eye(3, device=DEV).expand(P, 3, 3).contiguous()
+    t = torch.zeros(P, 3, device=DEV)
+    n = torch.zeros(P, dtype=torch.int32, device=DEV)
     a = torch.empty(P, device=DEV)
     s = torch.empty(P, device=DEV)
     inl = torch.empty(P, M, dtype=torch.uint8, device=DEV) if want_inl else None

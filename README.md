@@ -100,6 +100,28 @@ RTX 4090 has been tested.
 | `toolchain/cuda` | CUDA compiler for our library |
 | `.venv` | Python environment for videos and benchmarks |
 
+## AMD ROCm/HIP backend (experimental)
+
+The HIP backend is an experimental, wave32-only port for AMD RDNA GPUs (gfx10xx/gfx11xx/gfx12xx). It needs a working ROCm installation and a Python 3.12 venv with a ROCm build of PyTorch (see `docs/AMD_ROCm_HIP.md`); the CUDA installation above and `requirements.txt` are unchanged.
+
+    HIP_ARCH=gfx1103 ./build_hip.sh
+    FLASHSFM_BACKEND=hip PYTHONPATH=. python tests/test_hip_sfm.py
+    FLASHSFM_BACKEND=hip PYTHONPATH=. python tests/test_hip_boundaries.py
+    FLASHSFM_BACKEND=hip python benchmarks/sfm/ours.py fastest,fine m360 --rep 3
+
+`HIP_ARCH` is optional: if unset, the build queries `rocm_agent_enumerator`
+and requires an explicit value when no GPU can be detected. The build fails
+fast on non-wave32 architectures. `BUILD_DIR` defaults to `build/hip-$HIP_ARCH`
+and is replaced only after a successful build; an existing directory not
+created by this script is left untouched and rejected. The port currently
+changes only the native SfM library (SIFT, matching, tracks, global
+positioning, bundle adjustment, dense matching, two-view geometry, and
+rotation averaging); the Gaussian
+trainer is still the upstream CUDA InstantGS, so the photo-to-Gaussian scripts
+above still need CUDA. On gfx1103, Mip-NeRF 360 quality and repeatability are
+not yet at CUDA parity; see `docs/AMD_ROCm_HIP.md` for measured validation
+results and known limitations.
+
 ## Use
 Your own photos or video, with a stopwatch; the results are saved as a `.ply` model and a COLMAP-format camera model:
 

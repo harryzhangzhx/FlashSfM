@@ -66,6 +66,8 @@ static bool chol(std::vector<D> &A, int n) {
 extern "C" __attribute__((visibility("default"))) int fs_rotavg(int N, int P, const int *pairs, const float *Rel,
                                                                 const float *w, float *Rout, unsigned char *reg,
                                                                 float *err, float sigmaDeg, int l1, int gm) {
+  if (N <= 0)
+    return 0;
   std::vector<int> o;
   for (int p = 0; p < P; p++)
     if (w[p] > 0)

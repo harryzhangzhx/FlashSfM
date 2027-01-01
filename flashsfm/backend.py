@@ -333,6 +333,12 @@ def scaled_positions(N, pairs, R, t, w, reg, b, iters=10, delta=0.1):
 
 
 def global_positioning(tr, N, v, iters=60, hub=0.1, seed=0, c0=None, X0=None, tol=1e-3, log=None):
+    if tr.nt == 0 or N == 0:
+        c = torch.zeros(N, 3, device=DEV) if c0 is None else c0.clone()
+        X = X0.clone() if X0 is not None else torch.zeros(0, 3, device=DEV)
+        if log is not None:
+            log.append((0, 0.0))
+        return c, X
     g = torch.Generator(DEV).manual_seed(seed)
     c = (torch.rand(N, 3, device=DEV, generator=g) * 2 - 1) if c0 is None else c0.clone()
     X = torch.rand(tr.nt, 3, device=DEV, generator=g) * 2 - 1
@@ -384,7 +390,7 @@ def global_positioning(tr, N, v, iters=60, hub=0.1, seed=0, c0=None, X0=None, to
         call("fs_gp_update", tr.ptr, tr.img, v, acc[0], dc, acc[1], acc[2], tr.nt, blam, hub, Vi, X2, d2)
         st = (acc[0] + dc.view(N, 3), X2, d2)
     if log is not None:
-        log.append((it, best / tr.no))
+        log.append((it, best / max(1, tr.no)))
     return acc[0], acc[1]
 
 
@@ -392,6 +398,10 @@ def bundle_adjust(
     tr, R, c, intr, ci, pp, X, iters=10, scale=2.0, fix_k=True, fix_f=False, tol=1e-3, lam=1e-4, log=None, prior=None, fix_R=False
 ):
     """fix_R: keep the rotations. prior: (mean [G,2], weight [G,2]) on (log f, k), for photo collections where every image has its own weakly constrained camera"""
+    if tr.nt == 0 or tr.no == 0 or R.shape[0] == 0:
+        if log is not None:
+            log.append((0, 0.0, [0.0]))
+        return R, c, intr, X
     N, G = R.shape[0], intr.shape[0]
     I = intr.shape[1]
     n = 6 * N + I * G

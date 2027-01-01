@@ -170,5 +170,6 @@ __global__ void kern(const unsigned char *rgb, int N, int W, int H, const float 
 // (-1 = rejected)
 API void fs_dense(const unsigned char *rgb, int N, int W, int H, const float *cam, const int *size, const int *nbr,
                   int V, const int *optr, const float *obs, int S, float step, int hyp, int seed, float *out) {
+  WAVE32_GUARD();
   kern<<<(N * S + 127) / 128, 128>>>(rgb, N, W, H, cam, size, nbr, V, optr, obs, S, step, hyp, (unsigned)seed, out);
 }

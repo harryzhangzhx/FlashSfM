@@ -339,6 +339,7 @@ __global__ void k_describe(const float *__restrict__ G, const int2 *__restrict__
 }
 
 API void *fs_sift_create(int B, int W, int H, int K) {
+  WAVE32_GUARD();
   Sift *s = new Sift();
   s->B = B;
   s->W = W;
@@ -380,6 +381,7 @@ API void *fs_sift_create(int B, int W, int H, int K) {
   return s;
 }
 API void fs_sift_destroy(void *p) {
+  WAVE32_GUARD();
   Sift *s = (Sift *)p;
   cudaFree(s->G);
   cudaFree(s->cand);
@@ -392,6 +394,9 @@ API void fs_sift_destroy(void *p) {
 // img: uint8 [n,H,W] on device; size: int2 [n]; outputs indexed from imgBase
 API void fs_sift_run(void *p, const uint8_t *img, const int2 *size, int n, int imgBase, float4 *kp, uint8_t *desc,
                      int *cnt, float peak, float edge, int maxOri) {
+  WAVE32_GUARD();
+  if (n <= 0)
+    return;
   Sift *s = (Sift *)p;
   const int B = n;
   CK(cudaMemsetAsync(s->ncand, 0, B * 4));

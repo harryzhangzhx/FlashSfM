@@ -126,6 +126,17 @@ write_colmap(r, "sparse/0")
 
 Internet photo collections, where every photo has its own camera, use `flashsfm.photo_collections.run`. All settings are in `CFG` in `flashsfm/pipeline.py`.
 
+Wide-FoV fisheye lenses (`OPENCV_FISHEYE`, COLMAP model ID 5, including >180° FoV) and synchronized rigid multi-camera rigs (e.g. dual-fisheye 360° cameras with `cam0/` and `cam1/` folders and optional binary masks) use `flashsfm.fisheye`:
+
+```python
+from flashsfm.export import point_colors, write_colmap
+from flashsfm.fisheye import RigImages, run_fisheye
+
+rig = RigImages("path/to/rig_images", lenses=("cam0", "cam1"), masks_dir="path/to/masks")
+r = run_fisheye(rig)                                        # single-fisheye: lenses=("",)
+write_colmap(r, "sparse/0", rgb=point_colors(r, rig.rgb))   # writes OPENCV_FISHEYE (model ID 5)
+```
+
 `python tools/render_cameras.py path/to/photos out.png` (with `toolchain/igs/bin/python`) draws a reconstruction with its cameras, as in the picture above.
 
 `.ply` files are in InstantGS's compressed format; use its viewer.

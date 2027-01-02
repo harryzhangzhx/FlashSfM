@@ -581,3 +581,376 @@ API void fs_twoview(const float4 *kp, const float *foc, const float2 *pp, const 
                     float *score, uint8_t *inl, const int *sel, float fscale, const float *fsv) {
   k_twoview<<<P, TH>>>(kp, foc, pp, pairs, match, nm, K, M, thr, hyps, R, t, ninl, ang, score, inl, sel, fscale, fsv);
 }
+
+// ---------------- Spherical two-view geometry on pre-unprojected 3D unit rays
+// Works across full 360-degree FoV (fisheye, dual-fisheye, equirectangular) without
+// any z > 0 pinhole assumption. Threshold `ang_thr` is in radians (e.g. thr_px / f).
+
+DEV float sampson_sphere2(const float *E, V3 a, V3 b) {
+  const V3 l = {E[0] * a.x + E[1] * a.y + E[2] * a.z,
+                E[3] * a.x + E[4] * a.y + E[5] * a.z,
+                E[6] * a.x + E[7] * a.y + E[8] * a.z};
+  const V3 m = {E[0] * b.x + E[3] * b.y + E[6] * b.z,
+                E[1] * b.x + E[4] * b.y + E[7] * b.z,
+                E[2] * b.x + E[5] * b.y + E[8] * b.z};
+  const float r = dot(b, l);
+  const float denom = fmaxf(dot(l, l) + dot(m, m) - 2.f * r * r, 0.f) + 1e-20f;
+  return (r * r) / denom;
+}
+
+__global__ void k_twoview_rays(const float4 *__restrict__ rays, const int2 *__restrict__ pairs,
+                               const int2 *__restrict__ match, const int *__restrict__ nm,
+                               int K, int M, float ang_thr, int hyps, float *oR, float *ot,
+                               int *oninl, float *oang, float *oscore, uint8_t *oinl, const int *sel) {
+  __shared__ V3 ra[MAXN];
+  __shared__ V3 rb[MAXN];
+  __shared__ int vidx[MAXN];
+  __shared__ int nval;
+  __shared__ float Eb[9];
+  __shared__ float acc[21];
+  __shared__ int cnt4[4];
+  __shared__ M3 sR;
+  __shared__ V3 st;
+  __shared__ float work[TH];
+
+  const int q = blockIdx.x, p = sel ? sel[q] : q, id = threadIdx.x;
+  const int2 pr = pairs[p];
+  const int n = min(nm[p], MAXN);
+  const float th2 = ang_thr * ang_thr;
+
+  if (!id) {
+    nval = 0;
+  }
+  __syncthreads();
+
+  for (int i = id; i < n; i += TH) {
+    const int2 m = match[(size_t)p * M + i];
+    const float4 a = rays[(size_t)pr.x * K + m.x];
+    const float4 b = rays[(size_t)pr.y * K + m.y];
+    ra[i] = {a.x, a.y, a.z};
+    rb[i] = {b.x, b.y, b.z};
+    if (a.w > 0.f && b.w > 0.f) {
+      const int slot = atomicAdd(&nval, 1);
+      vidx[slot] = i;
+    }
+  }
+  __syncthreads();
+
+  const int nv = nval;
+  if (nv < 16) {
+    if (!id) {
+      oninl[q] = 0;
+      oscore[q] = 0.f;
+      oang[q] = 0.f;
+      for (int i = 0; i < 9; i++) {
+        oR[q * 9 + i] = (i % 4 == 0) ? 1.f : 0.f;
+      }
+      for (int i = 0; i < 3; i++) {
+        ot[q * 3 + i] = 0.f;
+      }
+    }
+    if (oinl) {
+      for (int i = id; i < M; i += TH) {
+        oinl[(size_t)q * M + i] = 0;
+      }
+    }
+    return;
+  }
+
+  unsigned s = (p * 2654435761u) ^ (id * 40503u + 1) * 2246822519u;
+  if (!s) {
+    s = 1;
+  }
+  for (int i = 0; i < 4; i++) {
+    rng(s);
+  }
+
+  float best = -1.f;
+  float bE[9];
+  const int ns = min(nv, 256);
+  for (int h = 0; h < hyps; h++) {
+    V3 a[5], b[5];
+    int ix[5];
+    for (int i = 0; i < 5; i++) {
+      bool ok;
+      do {
+        ix[i] = rng(s) % nv;
+        ok = true;
+        for (int j = 0; j < i; j++) {
+          ok &= (ix[j] != ix[i]);
+        }
+      } while (!ok);
+      const int mi = vidx[ix[i]];
+      a[i] = ra[mi];
+      b[i] = rb[mi];
+    }
+    float Es[10][9];
+    const int k = five_point(a, b, Es);
+    for (int e = 0; e < k; e++) {
+      float sc = 0.f;
+      for (int j = 0; j < ns; j++) {
+        const int mi = vidx[ns == nv ? j : (int)((unsigned)j * (unsigned)nv / ns)];
+        const float r = sampson_sphere2(Es[e], ra[mi], rb[mi]);
+        sc += fmaxf(0.f, 1.f - r / th2);
+      }
+      if (sc > best) {
+        best = sc;
+        for (int i = 0; i < 9; i++) {
+          bE[i] = Es[e][i];
+        }
+      }
+    }
+  }
+  work[id] = best;
+  __syncthreads();
+
+  int bt = 0;
+  float bs = -1.f;
+  for (int i = 0; i < TH; i++) {
+    if (work[i] > bs) {
+      bs = work[i];
+      bt = i;
+    }
+  }
+  if (id == bt) {
+    for (int i = 0; i < 9; i++) {
+      Eb[i] = bE[i];
+    }
+  }
+  if (id < 4) {
+    cnt4[id] = 0;
+  }
+  __syncthreads();
+
+  if (bs <= 0.f) {
+    if (!id) {
+      oninl[q] = 0;
+      oscore[q] = 0.f;
+      oang[q] = 0.f;
+      for (int i = 0; i < 9; i++) {
+        oR[q * 9 + i] = (i % 4 == 0) ? 1.f : 0.f;
+      }
+      for (int i = 0; i < 3; i++) {
+        ot[q * 3 + i] = 0.f;
+      }
+    }
+    if (oinl) {
+      for (int i = id; i < M; i += TH) {
+        oinl[(size_t)q * M + i] = 0;
+      }
+    }
+    return;
+  }
+
+  M3 Rc[2];
+  V3 tc;
+  E2rt(Eb, Rc, tc);
+  int lc[4] = {0, 0, 0, 0};
+  for (int k_idx = id; k_idx < nv; k_idx += TH) {
+    const int mi = vidx[k_idx];
+    const V3 va = ra[mi], vb = rb[mi];
+    if (sampson_sphere2(Eb, va, vb) > th2) {
+      continue;
+    }
+    for (int c = 0; c < 4; c++) {
+      const V3 t = (c & 1 ? -1.f : 1.f) * tc;
+      const V3 a = mul(Rc[c >> 1], va);
+      const V3 ab = cross(a, vb), at = cross(vb, t);
+      const float d = dot(ab, ab) + 1e-20f;
+      const float z1 = dot(at, ab) / d;
+      const float z2 = dot(cross(a, t), ab) / d;
+      lc[c] += (z1 > 0.f && z2 > 0.f);
+    }
+  }
+  for (int c = 0; c < 4; c++) {
+    atomicAdd(&cnt4[c], lc[c]);
+  }
+  __syncthreads();
+
+  if (!id) {
+    int c = 0;
+    for (int i = 1; i < 4; i++) {
+      if (cnt4[i] > cnt4[c]) {
+        c = i;
+      }
+    }
+    sR = Rc[c >> 1];
+    st = (c & 1 ? -1.f : 1.f) * tc;
+  }
+  __syncthreads();
+
+  // Robust 5-DoF Gauss-Newton on spherical Sampson residual
+  for (int it = 0; it < 12; it++) {
+    const M3 R = sR;
+    const V3 t = st;
+    V3 u = fabsf(t.x) < 0.6f ? v3(1.f, 0.f, 0.f) : v3(0.f, 1.f, 0.f);
+    u = unit(cross(t, u));
+    const V3 w = cross(t, u);
+    float E[9];
+    rt2E(R, t, E);
+    float dE[5][9];
+    for (int k = 0; k < 3; k++) {
+      const V3 g = {k == 0 ? 1.f : 0.f, k == 1 ? 1.f : 0.f, k == 2 ? 1.f : 0.f};
+      M3 dR;
+      for (int c = 0; c < 3; c++) {
+        const V3 r = cross(g, {R.a[c], R.a[3 + c], R.a[6 + c]});
+        dR.a[c] = r.x;
+        dR.a[3 + c] = r.y;
+        dR.a[6 + c] = r.z;
+      }
+      rt2E(dR, t, dE[k]);
+    }
+    rt2E(R, u, dE[3]);
+    rt2E(R, w, dE[4]);
+
+    float loc[20];
+    for (int i = 0; i < 20; i++) {
+      loc[i] = 0.f;
+    }
+    const float tt = th2 * (it < 6 ? 4.f : 1.f);
+    if (id < 20) {
+      acc[id] = 0.f;
+    }
+    __syncthreads();
+
+    for (int k_idx = id; k_idx < nv; k_idx += TH) {
+      const int mi = vidx[k_idx];
+      const V3 x = ra[mi], y = rb[mi];
+      const V3 l = {E[0] * x.x + E[1] * x.y + E[2] * x.z,
+                    E[3] * x.x + E[4] * x.y + E[5] * x.z,
+                    E[6] * x.x + E[7] * x.y + E[8] * x.z};
+      const V3 m = {E[0] * y.x + E[3] * y.y + E[6] * y.z,
+                    E[1] * y.x + E[4] * y.y + E[7] * y.z,
+                    E[2] * y.x + E[5] * y.y + E[8] * y.z};
+      const float num = dot(y, l);
+      const float denom = fmaxf(dot(l, l) + dot(m, m) - 2.f * num * num, 0.f) + 1e-20f;
+      const float inv = rsqrtf(denom);
+      const float r = num * inv;
+      const float r2 = r * r;
+      if (r2 > tt * 4.f) {
+        continue;
+      }
+      const float wt = 1.f / (1.f + r2 / (th2 * 0.25f)) / th2;
+      float J[5];
+      for (int k = 0; k < 5; k++) {
+        const float *d = dE[k];
+        const V3 a = {d[0] * x.x + d[1] * x.y + d[2] * x.z,
+                      d[3] * x.x + d[4] * x.y + d[5] * x.z,
+                      d[6] * x.x + d[7] * x.y + d[8] * x.z};
+        const V3 b = {d[0] * y.x + d[3] * y.y + d[6] * y.z,
+                      d[1] * y.x + d[4] * y.y + d[7] * y.z,
+                      d[2] * y.x + d[5] * y.y + d[8] * y.z};
+        const float dnum = dot(y, a);
+        const float half_dden = dot(l, a) + dot(m, b) - 2.f * num * dnum;
+        J[k] = dnum * inv - r * inv * inv * half_dden;
+      }
+      int c = 0;
+      for (int a = 0; a < 5; a++) {
+        for (int b = 0; b <= a; b++) {
+          loc[c++] += wt * J[a] * J[b];
+        }
+      }
+      for (int a = 0; a < 5; a++) {
+        loc[c++] += wt * J[a] * r;
+      }
+    }
+    for (int i = 0; i < 20; i++) {
+      atomicAdd(&acc[i], loc[i]);
+    }
+    __syncthreads();
+
+    if (!id) {
+      float A[25], b[5];
+      int c = 0;
+      for (int i = 0; i < 5; i++) {
+        for (int j = 0; j <= i; j++) {
+          A[i * 5 + j] = A[j * 5 + i] = acc[c++];
+        }
+      }
+      for (int i = 0; i < 5; i++) {
+        b[i] = -acc[c++];
+      }
+      for (int i = 0; i < 5; i++) {
+        A[i * 6] = A[i * 6] * 1.0001f + 1e-6f;
+      }
+      if (ldlt<5>(A, b)) {
+        float nn = 0.f;
+        for (int i = 0; i < 5; i++) {
+          nn += b[i] * b[i];
+        }
+        const float sc = nn > 0.04f ? 0.2f / sqrtf(nn) : 1.f;
+        for (int i = 0; i < 5; i++) {
+          b[i] *= sc;
+        }
+        sR = orthonormal(mul(rodrigues({b[0], b[1], b[2]}), R));
+        st = unit(t + b[3] * u + b[4] * w);
+      }
+    }
+    __syncthreads();
+  }
+
+  // Final inlier classification with spherical cheirality
+  {
+    const M3 R = sR;
+    const V3 t = st;
+    float E[9];
+    rt2E(R, t, E);
+    int c = 0;
+    float ang = 0.f, sc = 0.f;
+    if (!id) {
+      cnt4[0] = 0;
+      acc[0] = 0.f;
+      acc[1] = 0.f;
+    }
+    if (oinl) {
+      for (int i = id; i < M; i += TH) {
+        oinl[(size_t)q * M + i] = 0;
+      }
+    }
+    __syncthreads();
+    for (int k_idx = id; k_idx < nv; k_idx += TH) {
+      const int mi = vidx[k_idx];
+      const V3 va = ra[mi], vb = rb[mi];
+      const float r = sampson_sphere2(E, va, vb);
+      bool ok = (r < th2);
+      if (ok) {
+        const V3 a = unit(mul(R, va)), b = unit(vb), ab = cross(a, b);
+        const float d = dot(ab, ab) + 1e-20f;
+        const float z1 = dot(cross(b, t), ab) / d;
+        const float z2 = dot(cross(a, t), ab) / d;
+        const float an = asinf(fminf(1.f, sqrtf(d)));
+        if ((z1 <= 0.f || z2 <= 0.f) && an > 0.003f) {
+          ok = false;
+        } else {
+          c++;
+          ang += an;
+          sc += 1.f - r / th2;
+        }
+      }
+      if (oinl) {
+        oinl[(size_t)q * M + mi] = ok;
+      }
+    }
+    atomicAdd(&cnt4[0], c);
+    atomicAdd(&acc[0], ang);
+    atomicAdd(&acc[1], sc);
+    __syncthreads();
+    if (!id) {
+      oninl[q] = cnt4[0];
+      oang[q] = acc[0] / max(1, cnt4[0]);
+      oscore[q] = acc[1];
+      for (int i = 0; i < 9; i++) {
+        oR[q * 9 + i] = R.a[i];
+      }
+      ot[q * 3] = t.x;
+      ot[q * 3 + 1] = t.y;
+      ot[q * 3 + 2] = t.z;
+    }
+  }
+}
+
+API void fs_twoview_rays(const float4 *rays, const int2 *pairs, const int2 *match, const int *nm,
+                         int P, int K, int M, float ang_thr, int hyps, float *R, float *t, int *ninl,
+                         float *ang, float *score, uint8_t *inl, const int *sel) {
+  k_twoview_rays<<<P, TH>>>(rays, pairs, match, nm, K, M, ang_thr, hyps, R, t, ninl, ang, score, inl, sel);
+}

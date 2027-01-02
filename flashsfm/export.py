@@ -57,9 +57,24 @@ def write_colmap(res, out, rgb=None):
     k = np.asarray(res.reg)[oi]
     oi, oxy, ot = oi[k], oxy[k], ot[k]
     P = np.einsum("nij,nj->ni", R[oi], X[ot]) + t[oi]
-    p = P[:, :2] / P[:, 2:]
-    dk = res.intr.cpu().numpy()[:, 1].astype(np.float64)
-    e = np.linalg.norm(p * (1 + dk[ci[oi]] * (p * p).sum(1))[:, None] * intr[ci[oi]] + pp[oi] - oxy, axis=1)
+    is_fisheye = getattr(res, "camera_model", None) == "OPENCV_FISHEYE"
+    if is_fisheye:
+        intr_fe = res.intr.cpu().numpy().astype(np.float64)
+        gi = ci[oi]
+        fx, fy = intr_fe[gi, 0], intr_fe[gi, 1]
+        cx, cy = intr_fe[gi, 2], intr_fe[gi, 3]
+        k1, k2, k3, k4 = intr_fe[gi, 4], intr_fe[gi, 5], intr_fe[gi, 6], intr_fe[gi, 7]
+        rad = np.hypot(P[:, 0], P[:, 1])
+        th = np.arctan2(rad, P[:, 2])
+        t2 = th * th
+        th_d = th * (1.0 + k1 * t2 + k2 * t2**2 + k3 * t2**3 + k4 * t2**4)
+        scale = np.where(rad > 1e-8, th_d / np.maximum(rad, 1e-8), 1.0 / np.maximum(P[:, 2], 1e-8))
+        proj = np.stack([fx * scale * P[:, 0] + cx, fy * scale * P[:, 1] + cy], axis=1)
+        e = np.linalg.norm(proj - oxy, axis=1)
+    else:
+        p = P[:, :2] / P[:, 2:]
+        dk = res.intr.cpu().numpy()[:, 1].astype(np.float64)
+        e = np.linalg.norm(p * (1 + dk[ci[oi]] * (p * p).sum(1))[:, None] * intr[ci[oi]] + pp[oi] - oxy, axis=1)
     cnt = np.bincount(ot, minlength=len(X))
     err = np.bincount(ot, e, len(X)) / np.maximum(cnt, 1)
     o = np.argsort(oi, kind="stable")
@@ -73,19 +88,26 @@ def write_colmap(res, out, rgb=None):
     el["i"] = oi + 1
     el["s"] = slot
     ep = np.r_[0, np.cumsum(cnt)]
-    # one camera per distinct (size, intrinsics group): PINHOLE, or SIMPLE_RADIAL if it has lens distortion
+    # one camera per distinct (size, intrinsics group): OPENCV_FISHEYE (5), SIMPLE_RADIAL (2), or PINHOLE (1)
     key = {}
-    cam = [
-        key.setdefault((*map(int, res.size[i]), int(ci[i]), *map(float, pp[i])), len(key) + 1) for i in range(len(R))
-    ]
-    with open(out + "/cameras.bin", "wb") as f:
-        f.write(struct.pack("<Q", len(key)))
-        for (w, h, g, px, py), k in key.items():
-            f.write(
-                struct.pack("<iiQQ4d", k, 2, w, h, float(intr[g, 0]), px, py, float(dk[g]))
-                if dk[g]
-                else struct.pack("<iiQQ4d", k, 1, w, h, *map(float, intr[g]), px, py)
-            )
+    if is_fisheye:
+        cam = [key.setdefault((*map(int, res.size[i]), int(ci[i])), len(key) + 1) for i in range(len(R))]
+        with open(out + "/cameras.bin", "wb") as f:
+            f.write(struct.pack("<Q", len(key)))
+            for (w, h, g), k in key.items():
+                f.write(struct.pack("<iiQQ8d", k, 5, w, h, *map(float, intr_fe[g, :8])))
+    else:
+        cam = [
+            key.setdefault((*map(int, res.size[i]), int(ci[i]), *map(float, pp[i])), len(key) + 1) for i in range(len(R))
+        ]
+        with open(out + "/cameras.bin", "wb") as f:
+            f.write(struct.pack("<Q", len(key)))
+            for (w, h, g, px, py), k in key.items():
+                f.write(
+                    struct.pack("<iiQQ4d", k, 2, w, h, float(intr[g, 0]), px, py, float(dk[g]))
+                    if dk[g]
+                    else struct.pack("<iiQQ4d", k, 1, w, h, *map(float, intr[g]), px, py)
+                )
     with open(out + "/images.bin", "wb") as f:
         f.write(struct.pack("<Q", len(reg)))
         for i in reg:
